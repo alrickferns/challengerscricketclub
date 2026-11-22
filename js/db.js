@@ -107,9 +107,9 @@ const DB = (() => {
         return isInitialized && client !== null;
     }
 
-    let hasFormatColumn = null; // null = auto-detect, true = SQL column exists, false = fallback into turf
-    let hasDraftColumn = null;  // null = auto-detect, true = SQL column exists, false = column missing in Supabase
-    let hasOpensAtColumn = null; // null = auto-detect, true = SQL column exists, false = fallback into draft jsonb
+    let hasFormatColumn = false; // Auto-detected: format embedded in turf string (turf • format)
+    let hasDraftColumn = true;   // Auto-detected: draft JSONB column exists
+    let hasOpensAtColumn = false; // Auto-detected: opensAt stored resiliently inside draft.opensAt JSONB
 
     /* ----------------------------------------------------------
        HELPERS: MAP BETWEEN JS CAMELCASE & SQL SNAKE_CASE
@@ -257,6 +257,22 @@ const DB = (() => {
                     hasOpensAtColumn = ('opens_at' in data[0]);
                 }
                 const matches = data.map(dbToMatch);
+
+                // Preserve recently created local matches if not yet reflected in cloud snapshot
+                const localMatches = (typeof Matches !== 'undefined' && Matches.getAll) ? Matches.getAll() : [];
+                const cloudIds = new Set(matches.map(m => m.id));
+                const pendingSyncMatches = localMatches.filter(m => {
+                    if (!m || !m.id || cloudIds.has(m.id)) return false;
+                    const createdMs = m.createdAt ? new Date(m.createdAt).getTime() : 0;
+                    // If created in the last 15 minutes, preserve and sync to cloud
+                    return (Date.now() - createdMs) < 15 * 60 * 1000;
+                });
+
+                for (const pending of pendingSyncMatches) {
+                    matches.push(pending);
+                    saveMatch(pending).catch(e => console.warn('Syncing pending match to cloud:', e));
+                }
+
                 if (typeof Matches !== 'undefined' && Matches.save) {
                     Matches.save(matches);
                 } else {
@@ -383,32 +399,41 @@ const DB = (() => {
             if (hasOpensAtColumn === false) {
                 delete payload.opens_at;
             }
-            let { error } = await client.from('matches').upsert(payload);
-            if (error && (error.code === 'PGRST204' || (error.message && error.message.toLowerCase().includes('format')))) {
-                // 'format' column not yet in Supabase table schema
-                console.warn('Supabase matches table format column not found, using backward compatible turf embedding.');
-                hasFormatColumn = false;
-                delete payload.format;
-                if (match.format && !payload.turf.includes(' • ')) {
-                    payload.turf = `${match.turf} • ${match.format}`;
+
+            // Retry loop up to 4 attempts adapting dynamically to Supabase column differences
+            let lastError = null;
+            for (let attempt = 0; attempt < 4; attempt++) {
+                const { error } = await client.from('matches').upsert(payload);
+                if (!error) {
+                    return match;
                 }
-                const retry = await client.from('matches').upsert(payload);
-                if (retry.error) throw retry.error;
-            } else if (error && (error.code === 'PGRST204' || (error.message && error.message.toLowerCase().includes('draft')))) {
-                hasDraftColumn = false;
-                delete payload.draft;
-                const retry = await client.from('matches').upsert(payload);
-                if (retry.error) throw retry.error;
-            } else if (error && (error.code === 'PGRST204' || (error.message && error.message.toLowerCase().includes('opens_at')))) {
-                hasOpensAtColumn = false;
-                delete payload.opens_at;
-                const retry = await client.from('matches').upsert(payload);
-                if (retry.error) throw retry.error;
-            } else if (!error) {
-                if (hasFormatColumn === null) hasFormatColumn = true;
-                if (hasDraftColumn === null && payload.draft !== undefined) hasDraftColumn = true;
-                if (hasOpensAtColumn === null && payload.opens_at !== undefined) hasOpensAtColumn = true;
+                lastError = error;
+                const msg = ((error.message || '') + ' ' + (error.details || '')).toLowerCase();
+                const code = error.code;
+
+                if (code === 'PGRST204' || code === '42703' || msg.includes('column')) {
+                    if (msg.includes('opens_at') || ('opens_at' in payload)) {
+                        hasOpensAtColumn = false;
+                        delete payload.opens_at;
+                        continue;
+                    }
+                    if (msg.includes('format') || ('format' in payload)) {
+                        hasFormatColumn = false;
+                        delete payload.format;
+                        if (match.format && !payload.turf.includes(' • ')) {
+                            payload.turf = `${match.turf} • ${match.format}`;
+                        }
+                        continue;
+                    }
+                    if (msg.includes('draft') || ('draft' in payload)) {
+                        hasDraftColumn = false;
+                        delete payload.draft;
+                        continue;
+                    }
+                }
+                break;
             }
+            if (lastError) throw lastError;
             return match;
         } catch (err) {
             console.error('Error saving match to Supabase:', err);
