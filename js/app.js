@@ -173,6 +173,13 @@ const App = (() => {
         }
     }
 
+    function clearDateFilter() {
+        selectedDate = null;
+        renderDateStrip();
+        renderMatchCards();
+        document.getElementById('section-heading').textContent = 'Upcoming Matches';
+    }
+
     /* ----------------------------------------------------------
        MATCH CARDS
     ---------------------------------------------------------- */
@@ -192,6 +199,17 @@ const App = (() => {
         if (matches.length === 0) {
             container.innerHTML = '';
             emptyState.style.display = 'flex';
+            const emptyTitle = emptyState.querySelector('h3');
+            const emptyDesc = emptyState.querySelector('p');
+            if (selectedDate) {
+                if (emptyTitle) emptyTitle.textContent = 'No Matches On This Day';
+                if (emptyDesc) {
+                    emptyDesc.innerHTML = `No games scheduled for ${document.getElementById('section-heading').textContent}.<br><button type="button" class="btn btn-sm btn-outline-gold" style="margin-top:12px; cursor:pointer;" onclick="App.clearDateFilter()">Show All Upcoming Matches</button>`;
+                }
+            } else {
+                if (emptyTitle) emptyTitle.textContent = 'No Matches Scheduled';
+                if (emptyDesc) emptyDesc.textContent = 'Check back later for upcoming match days!';
+            }
             return;
         }
 
@@ -1593,7 +1611,8 @@ const App = (() => {
         handleOpenRegistrationNow,
         formatCountdown,
         formatOpensAtDate,
-        toDateString
+        toDateString,
+        clearDateFilter
     };
 })();
 

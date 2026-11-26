@@ -336,7 +336,7 @@ const Admin = (() => {
     }
 
     /** Handle create match form submission */
-    function handleCreateMatch(e) {
+    async function handleCreateMatch(e) {
         e.preventDefault();
         const form = e.target;
 
@@ -362,7 +362,7 @@ const Admin = (() => {
             return;
         }
 
-        Matches.create({ date, startTime, endTime, turf, format, maxPlayers, opensAt });
+        const newMatch = Matches.create({ date, startTime, endTime, turf, format, maxPlayers, opensAt });
 
         // Reset form but keep default max players
         form.reset();
@@ -381,7 +381,18 @@ const Admin = (() => {
             if (App.renderMatchCards) App.renderMatchCards();
             if (App.renderDateStrip) App.renderDateStrip();
         }
-        App.showToast('Match created! 🏏');
+
+        if (typeof window !== 'undefined' && window.DB && DB.isLive()) {
+            try {
+                await DB.saveMatch(newMatch);
+                App.showToast('Match created & synced to cloud! 🏏');
+            } catch (err) {
+                console.warn('Match created locally, cloud sync pending:', err);
+                App.showToast('Match created! 🏏');
+            }
+        } else {
+            App.showToast('Match created! 🏏');
+        }
     }
 
     /** Open edit match modal */
@@ -416,7 +427,7 @@ const Admin = (() => {
     }
 
     /** Handle edit match form submission */
-    function handleEditMatch(e) {
+    async function handleEditMatch(e) {
         e.preventDefault();
         const form = e.target;
         const matchId = form.querySelector('#edit-match-id').value;
@@ -453,6 +464,13 @@ const Admin = (() => {
         });
 
         if (updated) {
+            if (typeof window !== 'undefined' && window.DB && DB.isLive()) {
+                try {
+                    await DB.saveMatch(updated);
+                } catch (err) {
+                    console.warn('Match updated locally, cloud sync pending:', err);
+                }
+            }
             App.showToast('Match updated! 🏏');
             closeEditModal();
             renderAdminPanel();
