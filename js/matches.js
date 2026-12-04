@@ -113,10 +113,10 @@ const Matches = (() => {
     }
 
     /** Save matches array and sync in-memory cache */
-    function save(matches) {
+    function save(matches, options = {}) {
         _rebuildMatchesIndex(matches);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(_matchesCache));
-        if (typeof window !== 'undefined' && window.Badges && Badges.invalidateCache) {
+        if (!options.skipBadgeInvalidate && typeof window !== 'undefined' && window.Badges && Badges.invalidateCache) {
             Badges.invalidateCache();
         }
     }
@@ -163,7 +163,7 @@ const Matches = (() => {
     }
 
     /** Update a match by ID (partial update) */
-    function update(id, updates) {
+    function update(id, updates, options = {}) {
         const matches = getAll();
         const idx = matches.findIndex(m => m.id === id);
         if (idx === -1) return null;
@@ -173,15 +173,47 @@ const Matches = (() => {
             cleanUpdates.opensAt = cleanUpdates.opensAt ? normalizeOpensAt(cleanUpdates.opensAt) : null;
         }
 
-        matches[idx] = { ...matches[idx], ...cleanUpdates };
-        save(matches);
+        const prevMatch = matches[idx];
+        matches[idx] = { ...prevMatch, ...cleanUpdates };
 
-        // Sync to cloud if live
-        if (typeof window !== 'undefined' && window.DB && DB.isLive()) {
+        // Avoid expensive badge cache invalidation when only draft state updates mid-draft
+        const onlyDraftChanged = Object.keys(cleanUpdates).length === 1 && ('draft' in cleanUpdates);
+        const draftStatusStable = onlyDraftChanged && prevMatch.locked && cleanUpdates.draft && cleanUpdates.draft.status === 'in_progress';
+        save(matches, { skipBadgeInvalidate: draftStatusStable });
+
+        // Sync to cloud if live (unless caller already updated Supabase directly)
+        if (!options.skipCloudSync && typeof window !== 'undefined' && window.DB && DB.isLive()) {
             DB.saveMatch(matches[idx]).catch(err => console.warn('Could not sync updated match to cloud:', err));
         }
 
         return matches[idx];
+    }
+
+    /** Insert or replace a single match in local cache without pushing to cloud */
+    function upsertLocal(matchObj) {
+        if (!matchObj || !matchObj.id) return null;
+        const matches = getAll();
+        const idx = matches.findIndex(m => m.id === matchObj.id);
+        const prev = idx !== -1 ? matches[idx] : null;
+        if (idx !== -1) {
+            matches[idx] = matchObj;
+        } else {
+            matches.push(matchObj);
+        }
+        const onlyDraftMidProgress = Boolean(
+            prev &&
+            prev.date === matchObj.date &&
+            prev.locked === matchObj.locked &&
+            Array.isArray(prev.playing) &&
+            Array.isArray(matchObj.playing) &&
+            prev.playing.length === matchObj.playing.length &&
+            matchObj.draft &&
+            matchObj.draft.status === 'in_progress' &&
+            prev.draft &&
+            prev.draft.status === 'in_progress'
+        );
+        save(matches, { skipBadgeInvalidate: onlyDraftMidProgress });
+        return matchObj;
     }
 
     /** Delete a match by ID */
@@ -239,6 +271,7 @@ const Matches = (() => {
         invalidateCache,
         create,
         update,
+        upsertLocal,
         remove,
         getUpcoming,
         getMatchesForDate,

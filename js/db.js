@@ -81,8 +81,8 @@ const DB = (() => {
                 .on(
                     'postgres_changes',
                     { event: '*', schema: 'public', table: 'matches' },
-                    () => {
-                        debouncedFetchAndSyncMatches();
+                    (payload) => {
+                        handleRealtimeMatchEvent(payload);
                     }
                 )
                 .on(
@@ -99,6 +99,117 @@ const DB = (() => {
                 });
         } catch (e) {
             console.warn('Could not bind Supabase realtime channel:', e);
+        }
+    }
+
+    // Track in-flight draft writes per match so stale realtime echoes do not flicker optimistic UI
+    const _inFlightDraftSaves = new Map();
+
+    /** Handle targeted single-match Realtime update without re-downloading all historical matches */
+    async function handleRealtimeMatchEvent(payload) {
+        if (!payload || payload.eventType === 'DELETE') {
+            debouncedFetchAndSyncMatches();
+            return;
+        }
+
+        const newRow = payload.new;
+        if (!newRow || !newRow.id) {
+            debouncedFetchAndSyncMatches();
+            return;
+        }
+
+        // If this phone has an active draft write in flight for this match, skip intermediate echo;
+        // once our write completes (or conflicts), local state/UI syncs directly.
+        if ((_inFlightDraftSaves.get(newRow.id) || 0) > 0) {
+            return;
+        }
+
+        // Check if payload has full match fields including draft & playing
+        const hasFullRow = ('playing' in newRow) && ('draft' in newRow || hasDraftColumn === false);
+        let updatedMatch = null;
+
+        if (hasFullRow) {
+            updatedMatch = dbToMatch(newRow);
+            if (typeof Matches !== 'undefined' && Matches.upsertLocal) {
+                Matches.upsertLocal(updatedMatch);
+            }
+        } else {
+            // Fallback: fetch ONLY this single match row (much lighter than SELECT *)
+            updatedMatch = await fetchSingleMatch(newRow.id);
+        }
+
+        if (updatedMatch) {
+            refreshUiAfterMatchesSync(updatedMatch.id);
+        } else {
+            debouncedFetchAndSyncMatches();
+        }
+    }
+
+    /** Fetch a single match by ID from Supabase and update local cache */
+    async function fetchSingleMatch(matchId) {
+        if (!isLive() || !matchId) return null;
+        try {
+            const { data, error } = await client
+                .from('matches')
+                .select('*')
+                .eq('id', matchId)
+                .single();
+            if (error || !data) return null;
+            const match = dbToMatch(data);
+            if (typeof Matches !== 'undefined' && Matches.upsertLocal) {
+                Matches.upsertLocal(match);
+            }
+            return match;
+        } catch (err) {
+            console.warn('Error fetching single match:', err);
+            return null;
+        }
+    }
+
+    /** Refresh only the visible screen so active War Room is never lagged by hidden DOM rebuilds */
+    function refreshUiAfterMatchesSync(changedMatchId = null) {
+        if (typeof document === 'undefined') return;
+
+        const draftScreen = document.getElementById('draft-screen');
+        const isDraftActive = Boolean(draftScreen && draftScreen.classList.contains('active'));
+
+        if (isDraftActive) {
+            const activeDraftMatchId = (window.Draft && Draft.getCurrentMatchId) ? Draft.getCurrentMatchId() : null;
+            if (activeDraftMatchId && (!changedMatchId || changedMatchId === activeDraftMatchId)) {
+                Draft.renderDraftScreen(activeDraftMatchId);
+            }
+            return;
+        }
+
+        if (window.App) {
+            if (App.renderTicker) App.renderTicker();
+            if (App.renderMatchCards) App.renderMatchCards();
+            if (App.renderDateStrip) App.renderDateStrip();
+            if (App.checkAndNotifyPersonalPromotion) App.checkAndNotifyPersonalPromotion();
+
+            const detailScreen = document.getElementById('match-detail-screen');
+            if (detailScreen && detailScreen.classList.contains('active')) {
+                const matchIdInput = document.getElementById('add-player-match-id');
+                const activeMatchId = matchIdInput ? matchIdInput.value : null;
+                const allMatches = (typeof Matches !== 'undefined' && Matches.getAll) ? Matches.getAll() : [];
+                if (activeMatchId && (!changedMatchId || changedMatchId === activeMatchId)) {
+                    if (allMatches.find(m => m.id === activeMatchId)) {
+                        if (App.renderMatchDetail) {
+                            App.renderMatchDetail(activeMatchId);
+                        } else {
+                            App.showMatchDetail(activeMatchId);
+                        }
+                    } else {
+                        App.showToast('This match has been removed.');
+                        App.showScreen('home');
+                    }
+                }
+            }
+        }
+
+        const adminScreen = document.getElementById('admin-screen');
+        if (adminScreen && adminScreen.classList.contains('active') && window.Admin && Admin.renderAdminPanel) {
+            Admin.renderAdminPanel();
         }
     }
 
@@ -279,41 +390,8 @@ const DB = (() => {
                     localStorage.setItem('ccc_matches', JSON.stringify(matches));
                 }
 
-                // Trigger UI refresh
-                if (window.App) {
-                    if (App.renderTicker) App.renderTicker();
-                    if (App.renderMatchCards) App.renderMatchCards();
-                    if (App.renderDateStrip) App.renderDateStrip();
-                    if (App.checkAndNotifyPersonalPromotion) App.checkAndNotifyPersonalPromotion();
-
-                    const detailScreen = document.getElementById('match-detail-screen');
-                    if (detailScreen && detailScreen.classList.contains('active')) {
-                        const matchIdInput = document.getElementById('add-player-match-id');
-                        const activeMatchId = matchIdInput ? matchIdInput.value : null;
-                        if (activeMatchId && matches.find(m => m.id === activeMatchId)) {
-                            if (App.renderMatchDetail) {
-                                App.renderMatchDetail(activeMatchId);
-                            } else {
-                                App.showMatchDetail(activeMatchId);
-                            }
-                        } else if (activeMatchId) {
-                            App.showToast('This match has been removed.');
-                            App.showScreen('home');
-                        }
-                    }
-
-                    // Auto-sync War Room / Draft Screen for captains in real-time
-                    const draftScreen = document.getElementById('draft-screen');
-                    if (draftScreen && draftScreen.classList.contains('active')) {
-                        const activeDraftMatchId = (window.Draft && Draft.getCurrentMatchId) ? Draft.getCurrentMatchId() : null;
-                        if (activeDraftMatchId) {
-                            Draft.renderDraftScreen(activeDraftMatchId);
-                        }
-                    }
-                }
-                if (window.Admin && Admin.renderAdminPanel) {
-                    Admin.renderAdminPanel();
-                }
+                // Trigger UI refresh for currently visible screen
+                refreshUiAfterMatchesSync();
             }
         } catch (err) {
             console.warn('Error syncing matches from Supabase:', err);
@@ -563,10 +641,10 @@ const DB = (() => {
 
             if (updateErr) throw updateErr;
 
-            // Sync locally immediately
+            // Sync locally immediately (skip duplicate cloud write)
             match.playing = playing;
             match.waiting = waiting;
-            Matches.update(matchId, { playing, waiting });
+            Matches.update(matchId, { playing, waiting }, { skipCloudSync: true });
 
             return { success: true, message: resultMessage, status: resultStatus };
         } catch (err) {
@@ -641,8 +719,8 @@ const DB = (() => {
 
             if (updateErr) throw updateErr;
 
-            // Sync locally immediately
-            Matches.update(matchId, { playing, waiting });
+            // Sync locally immediately (skip duplicate cloud write)
+            Matches.update(matchId, { playing, waiting }, { skipCloudSync: true });
 
             return {
                 success: true,
@@ -689,7 +767,7 @@ const DB = (() => {
                     }
 
                     await client.from('matches').update({ playing, waiting }).eq('id', matchId);
-                    Matches.update(matchId, { playing, waiting });
+                    Matches.update(matchId, { playing, waiting }, { skipCloudSync: true });
 
                     return {
                         success: true,
@@ -760,7 +838,7 @@ const DB = (() => {
                 }
 
                 await client.from('matches').update({ playing, waiting }).eq('id', matchId);
-                Matches.update(matchId, { playing, waiting });
+                Matches.update(matchId, { playing, waiting }, { skipCloudSync: true });
 
                 return { success: true, message: 'Removed player', promoted };
             }
@@ -787,7 +865,7 @@ const DB = (() => {
             if (row) {
                 const newLocked = !row.locked;
                 await client.from('matches').update({ locked: newLocked }).eq('id', matchId);
-                Matches.update(matchId, { locked: newLocked });
+                Matches.update(matchId, { locked: newLocked }, { skipCloudSync: true });
                 return { ...dbToMatch(row), locked: newLocked };
             }
         } catch (err) {
@@ -797,28 +875,85 @@ const DB = (() => {
         return Squad.toggleLock(matchId);
     }
 
-    /** Save draft state for a match */
-    async function saveMatchDraft(matchId, draft) {
-        Matches.update(matchId, { draft });
+    // Per-match sequential save queue so rapid proxy picks never execute out-of-order
+    const _draftSaveQueues = new Map();
 
-        if (isLive()) {
+    /** Save draft state for a match (supports optional atomic expectedPickIndex guard) */
+    function saveMatchDraft(matchId, draft, expectedPickIndex = null) {
+        Matches.update(matchId, { draft }, { skipCloudSync: true });
+
+        if (!isLive()) {
+            return Promise.resolve({ ok: true, draft });
+        }
+
+        const draftSnapshot = draft ? JSON.parse(JSON.stringify(draft)) : null;
+
+        const prevChain = _draftSaveQueues.get(matchId) || Promise.resolve();
+        const nextTask = prevChain.catch(() => {}).then(async () => {
+            _inFlightDraftSaves.set(matchId, (_inFlightDraftSaves.get(matchId) || 0) + 1);
             try {
-                // Try to update Supabase if draft column exists
-                const { error } = await client.from('matches').update({ draft }).eq('id', matchId);
+                if (draftSnapshot !== null && expectedPickIndex !== null && expectedPickIndex !== undefined) {
+                    const { data: updatedRows, error } = await client
+                        .from('matches')
+                        .update({ draft: draftSnapshot })
+                        .eq('id', matchId)
+                        .filter('draft->>currentPickIndex', 'eq', String(expectedPickIndex))
+                        .select('id');
+
+                    if (error) {
+                        console.error('Supabase saveMatchDraft error:', error);
+                        if (error.code === 'PGRST204' || (error.message && error.message.toLowerCase().includes('draft'))) {
+                            hasDraftColumn = false;
+                            console.warn('⚠️ Supabase matches table is missing "draft" column. Captains on mobiles will not see the War Room until the column is added in Supabase SQL Editor.');
+                            return { ok: false, error };
+                        }
+                        // Fallback unconditional update if filter syntax unsupported
+                        const retry = await client.from('matches').update({ draft: draftSnapshot }).eq('id', matchId);
+                        if (!retry.error) hasDraftColumn = true;
+                        return { ok: !retry.error, draft: draftSnapshot };
+                    }
+
+                    hasDraftColumn = true;
+
+                    // 0 rows updated -> either remote pick index moved ahead (conflict!) or row lacked key
+                    if (!updatedRows || updatedRows.length === 0) {
+                        const latest = await fetchSingleMatch(matchId);
+                        const remoteDraft = latest ? latest.draft : null;
+                        if (remoteDraft && remoteDraft.currentPickIndex !== expectedPickIndex) {
+                            return { ok: false, conflict: true, draft: remoteDraft };
+                        }
+                        // Remote still had same state or lacked JSON key -> safe unconditional update
+                        const fallback = await client.from('matches').update({ draft: draftSnapshot }).eq('id', matchId);
+                        return { ok: !fallback.error, draft: draftSnapshot };
+                    }
+
+                    return { ok: true, draft: draftSnapshot };
+                }
+
+                // Unconditional update (setup, toss, undo, redraw, delete)
+                const { error } = await client.from('matches').update({ draft: draftSnapshot }).eq('id', matchId);
                 if (error) {
                     console.error('Supabase saveMatchDraft error:', error);
                     if (error.code === 'PGRST204' || (error.message && error.message.toLowerCase().includes('draft'))) {
                         hasDraftColumn = false;
                         console.warn('⚠️ Supabase matches table is missing "draft" column. Captains on mobiles will not see the War Room until the column is added in Supabase SQL Editor.');
                     }
-                } else {
-                    hasDraftColumn = true;
+                    return { ok: false, error };
                 }
+                hasDraftColumn = true;
+                return { ok: true, draft: draftSnapshot };
             } catch (e) {
                 console.warn('Draft saved locally (Supabase column may be pending):', e);
+                return { ok: false, error: e };
+            } finally {
+                const count = (_inFlightDraftSaves.get(matchId) || 1) - 1;
+                if (count <= 0) _inFlightDraftSaves.delete(matchId);
+                else _inFlightDraftSaves.set(matchId, count);
             }
-        }
-        return draft;
+        });
+
+        _draftSaveQueues.set(matchId, nextTask);
+        return nextTask;
     }
 
     function isDraftColumnMissing() {

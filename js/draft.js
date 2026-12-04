@@ -16,69 +16,25 @@ const Draft = (() => {
     let currentMatchId = null;
     let wheelAnimationId = null;
     let poolSearchQuery = '';
-    let turnTimerInterval = null;
-    let turnSecondsRemaining = 60;
-    let currentTrackingPickIndex = -1;
+    let _lastRenderedSignature = null;
+    let _lastCompletedFanfareKey = null;
+    let _lastPickAttemptKey = '';
+    let _lastPickAttemptAt = 0;
 
-    /** Stop active turn timer */
-    function stopTurnTimer() {
-        if (turnTimerInterval) {
-            clearInterval(turnTimerInterval);
-            turnTimerInterval = null;
-        }
-    }
+    /** No-op kept for backward compatibility (turn timer removed) */
+    function stopTurnTimer() {}
 
-    /** Start 60s turn countdown with auto-pick fallback */
-    function startTurnTimer(matchId, activeTeamId, expectedPickIndex) {
-        stopTurnTimer();
-
-        if (currentTrackingPickIndex !== expectedPickIndex) {
-            currentTrackingPickIndex = expectedPickIndex;
-            turnSecondsRemaining = 60;
-        }
-
-        const updateTimerDisplay = () => {
-            const countEl = document.getElementById('turn-timer-countdown');
-            const fillEl = document.getElementById('draft-timer-progress-fill');
-            if (countEl) countEl.textContent = `${turnSecondsRemaining}s remaining`;
-            if (fillEl) {
-                const percent = Math.max(0, Math.round((turnSecondsRemaining / 60) * 100));
-                fillEl.style.width = `${percent}%`;
-                fillEl.className = 'draft-timer-progress ' + (turnSecondsRemaining > 20 ? 'green' : (turnSecondsRemaining > 10 ? 'yellow' : 'red'));
-            }
-        };
-
-        updateTimerDisplay();
-
-        turnTimerInterval = setInterval(() => {
-            turnSecondsRemaining--;
-            updateTimerDisplay();
-
-            if (turnSecondsRemaining <= 0) {
-                stopTurnTimer();
-
-                const match = Matches.getById(matchId);
-                if (match && match.draft && match.draft.status === 'in_progress' && match.draft.currentPickIndex === expectedPickIndex) {
-                    const pool = match.draft.unpickedPool || [];
-                    if (pool.length > 0) {
-                        const fallbackPlayerId = pool[0];
-                        const player = Auth.getPlayerById(fallbackPlayerId);
-                        const curUser = Auth.getCurrentUser();
-                        const activeTeam = getActiveTeam(match.draft);
-                        const isMyTurn = activeTeam && activeTeam.captainId === (curUser ? curUser.id : '');
-                        const isAdmin = Auth.isAdmin();
-
-                        // Only the active captain or admin triggers the auto-pick execution
-                        if (isMyTurn || isAdmin) {
-                            if (typeof window.App !== 'undefined' && App.showToast) {
-                                App.showToast(`⏰ Time expired! Auto-picked ${player ? player.name : 'player'} for ${activeTeam ? activeTeam.name : 'team'}`);
-                            }
-                            Draft.executePick(matchId, activeTeamId, fallbackPlayerId);
-                        }
-                    }
-                }
-            }
-        }, 1000);
+    /** Build a fast render signature to skip redundant DOM rebuilds on self-echoes */
+    function buildDraftRenderSignature(match, draft, userId, isAdmin) {
+        const dStatus = draft && draft.status ? draft.status : 'setup';
+        const pickIdx = draft && typeof draft.currentPickIndex === 'number' ? draft.currentPickIndex : -1;
+        const histLen = draft && Array.isArray(draft.history) ? draft.history.length : 0;
+        const tossWinner = draft && draft.tossWinnerId ? draft.tossWinnerId : '';
+        const teamsSig = draft && Array.isArray(draft.teams)
+            ? draft.teams.map(t => `${t.id}:${Array.isArray(t.players) ? t.players.length : 0}`).join(',')
+            : '';
+        const playingLen = Array.isArray(match.playing) ? match.playing.length : 0;
+        return `${match.id}|${dStatus}|${pickIdx}|${histLen}|${tossWinner}|${teamsSig}|${playingLen}|${userId}|${isAdmin ? 1 : 0}`;
     }
 
     /**
@@ -643,6 +599,8 @@ const Draft = (() => {
     /** Open Draft Room Screen */
     function openDraftRoom(matchId) {
         currentMatchId = matchId;
+        _lastRenderedSignature = null;
+        poolSearchQuery = '';
         const match = Matches.getById(matchId);
         if (!match) return;
 
@@ -704,7 +662,7 @@ const Draft = (() => {
     }
 
     /** Main router for draft container inside #draft-screen */
-    function renderDraftScreen(matchId) {
+    function renderDraftScreen(matchId, force = false) {
         currentMatchId = matchId;
         const match = Matches.getById(matchId);
         if (!match) return;
@@ -733,11 +691,17 @@ const Draft = (() => {
             }
         }
 
-        const hasActiveDraft = Boolean(draft && typeof draft === 'object' && draft.status && Array.isArray(draft.teams) && draft.teams.length > 0);
+        const currentUser = (typeof Auth !== 'undefined' && Auth.getCurrentUser) ? Auth.getCurrentUser() : null;
+        const currentUserId = currentUser ? currentUser.id : '';
+        const isAdmin = (typeof Auth !== 'undefined' && Auth.isAdmin) ? Auth.isAdmin() : false;
+        const nextSig = buildDraftRenderSignature(match, draft, currentUserId, isAdmin);
 
-        if (!hasActiveDraft || draft.status !== 'in_progress') {
-            stopTurnTimer();
+        if (!force && _lastRenderedSignature === nextSig && container.innerHTML.trim() !== '') {
+            return;
         }
+        _lastRenderedSignature = nextSig;
+
+        const hasActiveDraft = Boolean(draft && typeof draft === 'object' && draft.status && Array.isArray(draft.teams) && draft.teams.length > 0);
 
         if (!hasActiveDraft || draft.status === 'setup') {
             // Need setup
@@ -921,8 +885,9 @@ const Draft = (() => {
         }
 
         const draftState = createInitialDraftState(matchId, numTeams, captainConfigs);
+        _lastCompletedFanfareKey = null;
+        renderDraftScreen(matchId, true);
         await DB.saveMatchDraft(matchId, draftState);
-        renderDraftScreen(matchId);
     }
 
     /** 2. TOSS VIEW: 2 Teams (3D Coin Flip) or 3+ Teams (Spin the Wheel) */
@@ -1271,7 +1236,58 @@ const Draft = (() => {
 
     /** Transition from Toss to War Room */
     function enterWarRoom(matchId) {
-        renderDraftScreen(matchId);
+        renderDraftScreen(matchId, true);
+    }
+
+    /** Build HTML for the available unpicked player pool */
+    function renderAvailablePoolHtml(match, draft, activeTeam, isUserTurn, isAdmin) {
+        const unpicked = Array.isArray(draft.unpickedPool) ? draft.unpickedPool : [];
+        let visiblePool = [...unpicked];
+        if (poolSearchQuery) {
+            const query = poolSearchQuery.toLowerCase();
+            visiblePool = visiblePool.filter(pid => {
+                const p = Auth.getPlayerById(pid);
+                return p && p.name.toLowerCase().includes(query);
+            });
+        }
+
+        if (visiblePool.length > 0) {
+            const canPickNow = isUserTurn || isAdmin;
+            const activeTeamId = activeTeam ? activeTeam.id : '';
+            const pickBtnClass = isUserTurn ? 'btn-active-pick' : (isAdmin ? 'btn-proxy-pick' : 'btn-disabled');
+            const pickBtnText = isUserTurn ? 'Pick ➔' : (isAdmin ? '🛡️ Pick ➔' : 'Wait');
+
+            return visiblePool.map((pid, idx) => {
+                const player = Auth.getPlayerById(pid);
+                const pName = player ? player.name : 'Unknown Player';
+                const initials = (typeof window !== 'undefined' && window.App && window.App.getInitials)
+                    ? window.App.getInitials(pName)
+                    : pName.substr(0, 2).toUpperCase();
+
+                return `
+                    <div class="pool-player-card">
+                        <div class="pool-player-left">
+                            <span class="pool-player-idx">${idx + 1}</span>
+                            <div class="player-avatar-badge">${initials}</div>
+                            <div class="pool-player-info">
+                                <span class="pool-player-name" onclick="Badges.openPassportModal('${safeHtml(pid)}', event)" style="cursor:pointer;" title="View Player Passport">${safeHtml(pName)}</span>
+                                <div class="pool-player-sub-row">
+                                    ${(typeof Badges !== 'undefined') ? Badges.renderBadgePillsHtml(pid, false) : ''}
+                                </div>
+                            </div>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-draft-pick ${pickBtnClass}"
+                                ${canPickNow ? '' : 'disabled'}
+                                onclick="Draft.executePick('${match.id}', '${activeTeamId}', '${safeHtml(pid)}')">
+                            <span>${pickBtnText}</span>
+                        </button>
+                    </div>`;
+            }).join('');
+        }
+        if (unpicked.length === 0) {
+            return '<p class="squad-empty">All players selected! Finalizing squads...</p>';
+        }
+        return `<p class="squad-empty">No players matching "${safeHtml(poolSearchQuery)}".</p>`;
     }
 
     /** 3. DRAFT WAR ROOM VIEW (With Live Filters, Audio, Ticker, Undo & Captain Roles) */
@@ -1280,6 +1296,13 @@ const Draft = (() => {
             renderSetupView(match, container);
             return;
         }
+
+        // Capture scroll & active search input focus before updating DOM
+        const prevScrollY = typeof window !== 'undefined' ? (window.scrollY || 0) : 0;
+        const prevSearchEl = typeof document !== 'undefined' ? document.getElementById('pool-search-input') : null;
+        const searchHadFocus = Boolean(prevSearchEl && typeof document !== 'undefined' && document.activeElement === prevSearchEl);
+        const searchSelStart = searchHadFocus && typeof prevSearchEl.selectionStart === 'number' ? prevSearchEl.selectionStart : null;
+        const searchSelEnd = searchHadFocus && typeof prevSearchEl.selectionEnd === 'number' ? prevSearchEl.selectionEnd : null;
 
         const currentUser = Auth.getCurrentUser();
         const isAdmin = Auth.isAdmin();
@@ -1300,7 +1323,6 @@ const Draft = (() => {
         const isCaptainOfActiveTeam = activeTeam && activeTeam.captainId === currentUserId;
         const myCaptainedTeam = draft.teams.find(t => t.captainId === currentUserId);
         const isUserTurn = isCaptainOfActiveTeam;
-        const canPickNow = isUserTurn || isAdmin;
 
         const roundNum = Math.floor(draft.currentPickIndex / draft.teams.length) + 1;
         const pickNum = draft.currentPickIndex + 1;
@@ -1326,61 +1348,8 @@ const Draft = (() => {
                 </div>`;
         }).join('');
 
-        // Filter and Search available pool
-        let visiblePool = [...draft.unpickedPool];
-        if (poolSearchQuery) {
-            const query = poolSearchQuery.toLowerCase();
-            visiblePool = visiblePool.filter(pid => {
-                const p = Auth.getPlayerById(pid);
-                return p && p.name.toLowerCase().includes(query);
-            });
-        }
-
         // Available Pool Cards
-        let poolHtml = '';
-        if (visiblePool.length > 0) {
-            poolHtml = visiblePool.map((pid, idx) => {
-                const player = Auth.getPlayerById(pid);
-                const pName = player ? player.name : 'Unknown Player';
-                const initials = (typeof window !== 'undefined' && window.App && window.App.getInitials)
-                    ? window.App.getInitials(pName)
-                    : pName.substr(0, 2).toUpperCase();
-
-                let pickBtnClass = 'btn-disabled';
-                let pickBtnText = 'Wait';
-
-                if (isUserTurn) {
-                    pickBtnClass = 'btn-active-pick';
-                    pickBtnText = 'Pick ➔';
-                } else if (isAdmin) {
-                    pickBtnClass = 'btn-proxy-pick';
-                    pickBtnText = '🛡️ Pick ➔';
-                }
-
-                return `
-                    <div class="pool-player-card">
-                        <div class="pool-player-left">
-                            <span class="pool-player-idx">${idx + 1}</span>
-                            <div class="player-avatar-badge">${initials}</div>
-                            <div class="pool-player-info">
-                                <span class="pool-player-name" onclick="Badges.openPassportModal('${safeHtml(pid)}', event)" style="cursor:pointer;" title="View Player Passport">${safeHtml(pName)}</span>
-                                <div class="pool-player-sub-row">
-                                    ${(typeof Badges !== 'undefined') ? Badges.renderBadgePillsHtml(pid, false) : ''}
-                                </div>
-                            </div>
-                        </div>
-                        <button type="button" class="btn btn-sm btn-draft-pick ${pickBtnClass}"
-                                ${canPickNow ? '' : 'disabled'}
-                                onclick="Draft.executePick('${match.id}', '${activeTeam ? activeTeam.id : ''}', '${safeHtml(pid)}')">
-                            <span>${pickBtnText}</span>
-                        </button>
-                    </div>`;
-            }).join('');
-        } else if (draft.unpickedPool.length === 0) {
-            poolHtml = '<p class="squad-empty">All players selected! Finalizing squads...</p>';
-        } else {
-            poolHtml = `<p class="squad-empty">No players matching "${safeHtml(poolSearchQuery)}".</p>`;
-        }
+        const poolHtml = renderAvailablePoolHtml(match, draft, activeTeam, isUserTurn, isAdmin);
 
         // Recent Pick Ticker & Undo Button
         let latestPickHtml = '';
@@ -1446,17 +1415,6 @@ const Draft = (() => {
                     </div>
                 </div>
 
-                <!-- 60-Second Pick Countdown Timer -->
-                <div class="draft-turn-timer-wrap">
-                    <div class="draft-turn-timer-header">
-                        <span>⏱️ Pick Clock: <strong>${activeCap ? safeHtml(activeCap.name.split(' ')[0]) : 'Captain'}</strong> (${safeHtml(activeTeam ? activeTeam.name : 'Team')})</span>
-                        <span id="turn-timer-countdown">${turnSecondsRemaining}s remaining</span>
-                    </div>
-                    <div class="draft-timer-bar">
-                        <div id="draft-timer-progress-fill" class="draft-timer-progress green" style="width: 100%;"></div>
-                    </div>
-                </div>
-
                 <!-- Latest Pick Marquee / Undo Strip -->
                 ${latestPickHtml}
 
@@ -1482,10 +1440,10 @@ const Draft = (() => {
                                placeholder="Search available players by name..." 
                                value="${safeHtml(poolSearchQuery)}" 
                                oninput="Draft.handlePoolSearch(this.value)">
-                        ${poolSearchQuery ? '<button type="button" class="clear-search-btn" onclick="Draft.handlePoolSearch(\'\')">✕</button>' : ''}
+                        <button type="button" id="pool-search-clear-btn" class="clear-search-btn" style="display:${poolSearchQuery ? 'flex' : 'none'};" onclick="Draft.handlePoolSearch('')">✕</button>
                     </div>
 
-                    <div class="pool-cards-grid">
+                    <div id="pool-cards-grid" class="pool-cards-grid">
                         ${poolHtml}
                     </div>
                 </div>
@@ -1530,24 +1488,65 @@ const Draft = (() => {
                 ` : ''}
             </div>`;
 
-        startTurnTimer(match.id, activeTeam ? activeTeam.id : '', draft.currentPickIndex);
-    }
-
-    /** Live search input handler */
-    function handlePoolSearch(query) {
-        poolSearchQuery = query.trim();
-        const match = Matches.getById(currentMatchId);
-        if (match && match.draft && match.draft.status === 'in_progress') {
-            const container = document.getElementById('draft-container');
-            if (container) renderWarRoomView(match, match.draft, container);
+        // Restore scroll & search focus after DOM update so sync updates never interrupt captains
+        if (searchHadFocus) {
+            const newSearchEl = document.getElementById('pool-search-input');
+            if (newSearchEl) {
+                newSearchEl.focus({ preventScroll: true });
+                if (searchSelStart !== null && searchSelEnd !== null && newSearchEl.setSelectionRange) {
+                    newSearchEl.setSelectionRange(searchSelStart, searchSelEnd);
+                }
+            }
+        }
+        if (typeof window !== 'undefined' && typeof window.scrollTo === 'function' && prevScrollY > 0) {
+            window.scrollTo(0, prevScrollY);
         }
     }
 
-    /** Execute Draft Pick */
+    /** Live search input handler (updates only #pool-cards-grid in-place so mobile keyboards stay open with 0ms lag) */
+    function handlePoolSearch(query) {
+        poolSearchQuery = (query || '').trim();
+        const searchEl = document.getElementById('pool-search-input');
+        if (searchEl && !poolSearchQuery && searchEl.value) {
+            searchEl.value = '';
+        }
+        const clearBtn = document.getElementById('pool-search-clear-btn');
+        if (clearBtn) {
+            clearBtn.style.display = poolSearchQuery ? 'flex' : 'none';
+        }
+
+        const match = Matches.getById(currentMatchId);
+        if (!match || !match.draft || match.draft.status !== 'in_progress') return;
+
+        const grid = document.getElementById('pool-cards-grid');
+        if (!grid) {
+            const container = document.getElementById('draft-container');
+            if (container) renderWarRoomView(match, match.draft, container);
+            return;
+        }
+
+        const currentUser = Auth.getCurrentUser();
+        const currentUserId = currentUser ? currentUser.id : '';
+        const isAdmin = Auth.isAdmin();
+        const activeTeam = getActiveTeam(match.draft);
+        const isUserTurn = Boolean(activeTeam && activeTeam.captainId === currentUserId);
+
+        grid.innerHTML = renderAvailablePoolHtml(match, match.draft, activeTeam, isUserTurn, isAdmin);
+    }
+
+    /** Execute Draft Pick (Optimistic 0ms UI + Atomic Cloud Sync + Multi-Phone Race Guard) */
     async function executePick(matchId, teamId, playerId) {
-        stopTurnTimer();
         const match = Matches.getById(matchId);
         if (!match || !match.draft) return;
+
+        const expectedPickIndex = match.draft.currentPickIndex;
+        const attemptKey = `${matchId}:${expectedPickIndex}:${playerId}`;
+        const now = Date.now();
+        if (attemptKey === _lastPickAttemptKey && (now - _lastPickAttemptAt) < 1200) {
+            return; // Ignore rapid accidental double-tap on the same pick
+        }
+        _lastPickAttemptKey = attemptKey;
+        _lastPickAttemptAt = now;
 
         const result = makePick(match.draft, teamId, playerId);
         if (!result.success) {
@@ -1555,16 +1554,23 @@ const Draft = (() => {
             return;
         }
 
+        // Instant optimistic feedback: Audio + Toast + Re-render at 0ms
         SoundFX.playPick();
-
-        await DB.saveMatchDraft(matchId, match.draft);
         App.showToast('Player selected! 🏏');
-        renderDraftScreen(matchId);
+        renderDraftScreen(matchId, true);
+
+        // Persist atomically to Supabase in background (sequentially queued per match)
+        const saveRes = await DB.saveMatchDraft(matchId, match.draft, expectedPickIndex);
+        if (saveRes && saveRes.conflict) {
+            if (typeof window !== 'undefined' && window.App && App.showToast) {
+                App.showToast('⚡ Another pick was just made — synced latest board!');
+            }
+            renderDraftScreen(matchId, true);
+        }
     }
 
     /** Handle Undo Last Pick */
     async function handleUndoPick(matchId) {
-        stopTurnTimer();
         const match = Matches.getById(matchId);
         if (!match || !match.draft) return;
 
@@ -1574,9 +1580,10 @@ const Draft = (() => {
             return;
         }
 
-        await DB.saveMatchDraft(matchId, match.draft);
+        _lastCompletedFanfareKey = null;
         App.showToast('Undid last pick ↩️');
-        renderDraftScreen(matchId);
+        renderDraftScreen(matchId, true);
+        await DB.saveMatchDraft(matchId, match.draft);
     }
 
     /** Reset / Redraw Draft (Admin only) */
@@ -1589,9 +1596,11 @@ const Draft = (() => {
                 const match = Matches.getById(matchId);
                 if (!match) return;
                 match.draft = null;
+                _lastCompletedFanfareKey = null;
+                poolSearchQuery = '';
                 await DB.saveMatchDraft(matchId, null);
                 App.showToast('Draft reset — ready to redraw squads! 🔄');
-                renderDraftScreen(matchId);
+                renderDraftScreen(matchId, true);
                 if (window.App && App.renderMatchCards) App.renderMatchCards();
             }
         );
@@ -1607,6 +1616,8 @@ const Draft = (() => {
                 const match = Matches.getById(matchId);
                 if (!match) return;
                 match.draft = null;
+                _lastCompletedFanfareKey = null;
+                poolSearchQuery = '';
                 await DB.saveMatchDraft(matchId, null);
                 App.showToast('Match day squads deleted 🗑️');
                 if (window.App) {
@@ -1624,10 +1635,13 @@ const Draft = (() => {
             return;
         }
 
-        stopTurnTimer();
         const isAdmin = Auth.isAdmin();
-        SoundFX.playFanfare();
-        setTimeout(() => launchConfetti(), 150);
+        const fanfareKey = `${match.id}:${draft.history ? draft.history.length : 0}`;
+        if (_lastCompletedFanfareKey !== fanfareKey) {
+            _lastCompletedFanfareKey = fanfareKey;
+            SoundFX.playFanfare();
+            setTimeout(() => launchConfetti(), 150);
+        }
 
         const waMessage = formatWhatsAppTeamsMessage(match, draft);
         const waUrl = `https://api.whatsapp.com/send?text=${encodeURIComponent(waMessage)}`;
@@ -1926,7 +1940,6 @@ const Draft = (() => {
         isSoundEnabled,
         launchConfetti,
         SoundFX,
-        startTurnTimer,
         stopTurnTimer
     };
 })();

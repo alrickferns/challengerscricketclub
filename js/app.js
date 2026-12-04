@@ -49,10 +49,6 @@ const App = (() => {
 
         currentScreen = name;
 
-        // Clean up draft timers if navigating away from draft
-        if (name !== 'draft' && typeof window.Draft !== 'undefined' && Draft.stopTurnTimer) {
-            Draft.stopTurnTimer();
-        }
         switch (name) {
             case 'home':
                 renderHome();
@@ -285,10 +281,10 @@ const App = (() => {
                         <div class="progress-bar ${isTeaser ? 'progress-bar-teaser' : ''}">
                             <div class="progress-fill ${isTeaser ? 'progress-fill-teaser' : ''}" style="width: ${fillPercent}%"></div>
                         </div>
-                        ${isTeaser 
-                            ? `<span class="progress-text teaser-gold">⏳ ${match.maxPlayers} Spots Opening Soon</span>`
-                            : `<span class="progress-text">${playingCount}/${match.maxPlayers} Spots Filled</span>`
-                        }
+                        ${isTeaser
+                    ? `<span class="progress-text teaser-gold">⏳ ${match.maxPlayers} Spots Opening Soon</span>`
+                    : `<span class="progress-text">${playingCount}/${match.maxPlayers} Spots Filled</span>`
+                }
                     </div>
                     <div class="match-card-footer">
                         <div class="slot-badges">
@@ -470,10 +466,10 @@ const App = (() => {
                     </div>
                     <div class="squad-list waiting-list">
                         ${match.waiting.length > 0 ? match.waiting.map((pid, idx) => {
-                            const player = Auth.getPlayerById(pid);
-                            const isMe = user && pid === user.id;
-                            const playerName = player ? player.name : 'Unknown Player';
-                            return `
+                const player = Auth.getPlayerById(pid);
+                const isMe = user && pid === user.id;
+                const playerName = player ? player.name : 'Unknown Player';
+                return `
                                 <div class="squad-player waiting-item ${isAdmin ? 'has-admin-tools' : ''} ${isMe ? 'is-me' : ''}">
                                     <div class="squad-player-left">
                                         <span class="squad-number wait">#${idx + 1}</span>
@@ -517,7 +513,7 @@ const App = (() => {
                                             </div>` : ''}
                                     </div>
                                 </div>`;
-                        }).join('') : '<p class="squad-empty-subtle">No players in the waiting queue.</p>'}
+            }).join('') : '<p class="squad-empty-subtle">No players in the waiting queue.</p>'}
                     </div>
                 </div>`
             : '';
@@ -1315,7 +1311,7 @@ const App = (() => {
             const mobile = document.getElementById('login-mobile').value.trim();
 
             if (!name) { showToast('Please enter your name'); return; }
-            
+
             const cleanMobile = (typeof Auth !== 'undefined' && Auth.normalizePhone)
                 ? Auth.normalizePhone(mobile)
                 : mobile.replace(/\D/g, '').slice(-10);
@@ -1327,7 +1323,7 @@ const App = (() => {
 
             const user = Auth.login(name, cleanMobile);
             if (window.DB && DB.isLive && DB.isLive()) {
-                await DB.savePlayer(user).catch(() => {});
+                await DB.savePlayer(user).catch(() => { });
             }
             showScreen('home');
             showToast(`Welcome, ${user.name}! 🏏`);
