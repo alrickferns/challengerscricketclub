@@ -384,7 +384,11 @@ const App = (() => {
     ---------------------------------------------------------- */
     function renderMatchDetail(matchId) {
         const match = Matches.getById(matchId);
-        if (!match) return;
+        if (!match) {
+            showToast('Match not found');
+            showScreen('home');
+            return;
+        }
 
         const user = Auth.getCurrentUser();
         const isAdmin = Auth.isAdmin();
@@ -935,8 +939,11 @@ const App = (() => {
                         el.textContent = `🔒 Opens in ${formatted}`;
                     });
                 } else if (diff <= 0) {
-                    // Reached zero or expired!
+                    // Reached zero or expired — persist locally so refresh doesn't show stale teaser
                     m.opensAt = null;
+                    if (typeof Matches !== 'undefined' && Matches.update) {
+                        Matches.update(m.id, { opensAt: null }, { skipCloudSync: true });
+                    }
                     needReRender = true;
                     showToast(`🎉 Registration is now OPEN for ${m.turf}! 🏏`);
                 }
@@ -1447,15 +1454,21 @@ const App = (() => {
         });
 
         /* --- Match card clicks (delegated) --- */
-        document.getElementById('match-list').addEventListener('click', (e) => {
+        document.getElementById('match-list').addEventListener('click', async (e) => {
             // Check if an action button was clicked
             const actionBtn = e.target.closest('[data-action]');
             if (actionBtn) {
                 e.stopPropagation();
+                if (actionBtn.disabled) return;
                 const matchId = actionBtn.dataset.matchId;
                 const action = actionBtn.dataset.action;
-                if (action === 'join') joinMatch(matchId);
-                else if (action === 'leave') leaveMatch(matchId);
+                actionBtn.disabled = true;
+                try {
+                    if (action === 'join') await joinMatch(matchId);
+                    else if (action === 'leave') await leaveMatch(matchId);
+                } finally {
+                    if (actionBtn.isConnected) actionBtn.disabled = false;
+                }
                 return;
             }
 
@@ -1513,9 +1526,16 @@ const App = (() => {
                     }
                 }
 
-                const result = (window.DB && DB.isLive())
-                    ? await DB.adminAddPlayer(matchId, { name, mobile: cleanMobile, target })
-                    : Squad.adminAddPlayer(matchId, { name, mobile: cleanMobile, target });
+                const submitBtn = document.getElementById('admin-add-player-submit');
+                if (submitBtn) submitBtn.disabled = true;
+                let result;
+                try {
+                    result = (window.DB && DB.isLive())
+                        ? await DB.adminAddPlayer(matchId, { name, mobile: cleanMobile, target })
+                        : Squad.adminAddPlayer(matchId, { name, mobile: cleanMobile, target });
+                } finally {
+                    if (submitBtn) submitBtn.disabled = false;
+                }
                 if (result.success) {
                     showToast(result.message);
                     closeAddPlayerModal();

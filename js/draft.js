@@ -665,9 +665,19 @@ const Draft = (() => {
     function renderDraftScreen(matchId, force = false) {
         currentMatchId = matchId;
         const match = Matches.getById(matchId);
-        if (!match) return;
-
         const container = document.getElementById('draft-container');
+        if (!match) {
+            if (container) {
+                container.innerHTML = `
+                    <div class="draft-empty-card">
+                        <div class="draft-empty-icon">🏏</div>
+                        <h3>Match Not Found</h3>
+                        <p>This match may have been deleted or moved.</p>
+                        <button class="btn btn-primary" onclick="App.showScreen('home')">Return Home</button>
+                    </div>`;
+            }
+            return;
+        }
         if (!container) return;
 
         updateSoundHeaderButton();
@@ -886,6 +896,7 @@ const Draft = (() => {
 
         const draftState = createInitialDraftState(matchId, numTeams, captainConfigs);
         _lastCompletedFanfareKey = null;
+        Matches.update(matchId, { draft: draftState }, { skipCloudSync: true });
         renderDraftScreen(matchId, true);
         await DB.saveMatchDraft(matchId, draftState);
     }
@@ -1285,7 +1296,12 @@ const Draft = (() => {
             }).join('');
         }
         if (unpicked.length === 0) {
-            return '<p class="squad-empty">All players selected! Finalizing squads...</p>';
+            return isAdmin
+                ? `<div class="squad-empty">
+                        <p>All confirmed players have been drafted!</p>
+                        <button type="button" class="btn btn-gold btn-sm" style="margin-top:10px;" onclick="Draft.finalizeIncompleteDraft('${match.id}')">🎉 Finalize Declared Squads</button>
+                   </div>`
+                : '<p class="squad-empty">All players selected! Finalizing squads...</p>';
         }
         return `<p class="squad-empty">No players matching "${safeHtml(poolSearchQuery)}".</p>`;
     }
@@ -1567,6 +1583,16 @@ const Draft = (() => {
             }
             renderDraftScreen(matchId, true);
         }
+    }
+
+    /** Finalize draft cleanly if all remaining players were removed/transferred mid-draft */
+    async function finalizeIncompleteDraft(matchId) {
+        const match = Matches.getById(matchId);
+        if (!match || !match.draft) return;
+        match.draft.status = 'completed';
+        _lastCompletedFanfareKey = null;
+        renderDraftScreen(matchId, true);
+        await DB.saveMatchDraft(matchId, match.draft);
     }
 
     /** Handle Undo Last Pick */
@@ -1929,6 +1955,7 @@ const Draft = (() => {
         enterWarRoom,
         executePick,
         handleUndoPick,
+        finalizeIncompleteDraft,
         handleRedrawDraft,
         handleDeleteDraft,
         openEditTeamsModal,

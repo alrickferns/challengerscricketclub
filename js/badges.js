@@ -415,7 +415,7 @@ const Badges = (() => {
         if (phoneEl) phoneEl.textContent = formattedPhone ? `📱 ${formattedPhone}` : '';
         if (avatarEl) {
             avatarEl.textContent = initials;
-            if (status.currentMilestone && status.currentMilestone.threshold >= 100) {
+            if (status.currentMilestone && status.currentMilestone.threshold >= 50) {
                 avatarEl.classList.add('avatar-hall-of-fame');
             } else {
                 avatarEl.classList.remove('avatar-hall-of-fame');

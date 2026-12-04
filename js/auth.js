@@ -370,6 +370,7 @@ const Auth = (() => {
                     if (curPhone) {
                         const targetUser = phoneMap.get(curPhone) || curUser;
                         targetUser.id = `p_${curPhone}`;
+                        if (curUser.isAdmin) targetUser.isAdmin = true;
                         localStorage.setItem(CURRENT_USER_KEY, JSON.stringify(targetUser));
                         if (typeof window !== 'undefined' && window.DB && DB.isLive && DB.isLive()) {
                             DB.savePlayer(targetUser).catch(() => {});

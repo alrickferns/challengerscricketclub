@@ -241,13 +241,20 @@ const Squad = (() => {
         if (!match) return { success: false, message: 'Match not found' };
 
         const candidate = Auth.getPlayerById(playerId);
-        const candPhone = candidate && Auth.normalizePhone ? Auth.normalizePhone(candidate.mobile) : '';
+        let candPhone = candidate && Auth.normalizePhone ? Auth.normalizePhone(candidate.mobile) : '';
+        if (!candPhone && typeof playerId === 'string' && playerId.startsWith('p_')) {
+            candPhone = playerId.slice(2);
+        }
 
         const matchesPlayer = (id) => {
             if (id === playerId) return true;
             if (!candPhone) return false;
-            const p = Auth.getPlayerById(id);
-            return p && Auth.normalizePhone && Auth.normalizePhone(p.mobile) === candPhone;
+            let idPhone = typeof id === 'string' && id.startsWith('p_') ? id.slice(2) : '';
+            if (!idPhone) {
+                const p = Auth.getPlayerById(id);
+                idPhone = p && Auth.normalizePhone ? Auth.normalizePhone(p.mobile) : '';
+            }
+            return Boolean(idPhone && idPhone === candPhone);
         };
 
         let playing = (match.playing || []).filter(id => !matchesPlayer(id));

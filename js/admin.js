@@ -166,6 +166,10 @@ const Admin = (() => {
                             onclick="Admin.handleToggleLock('${match.id}')">
                         ${match.locked ? '🔓 Unlock Squad' : '🔒 Lock Squad'}
                     </button>
+                    <button class="btn btn-sm btn-outline" title="Open Draft War Room"
+                            onclick="Draft.openDraftRoom('${match.id}')">
+                        ⚔️ War Room
+                    </button>
                     <button class="btn btn-sm btn-ghost-danger" title="Delete Match"
                             onclick="Admin.handleDelete('${match.id}')">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -280,9 +284,16 @@ const Admin = (() => {
     }
 
     /** Open registration immediately, removing teaser mode */
-    function handleOpenRegistrationNow(matchId) {
+    async function handleOpenRegistrationNow(matchId) {
         const updated = Matches.update(matchId, { opensAt: null });
         if (updated) {
+            if (typeof window !== 'undefined' && window.DB && DB.isLive()) {
+                try {
+                    await DB.saveMatch(updated);
+                } catch (err) {
+                    console.warn('Could not sync immediate registration open:', err);
+                }
+            }
             App.showToast('Registration is now open! 🏏');
             renderAdminPanel();
             if (window.App) {
